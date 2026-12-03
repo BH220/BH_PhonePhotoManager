@@ -5,6 +5,8 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
 using ImageMagick;
 
 namespace BH_PhonePhotoManager
@@ -17,7 +19,9 @@ namespace BH_PhonePhotoManager
             Console.OutputEncoding = Encoding.UTF8;
             Console.InputEncoding = Encoding.UTF8;
 
-            string basePath = Path.GetDirectoryName(Environment.ProcessPath) ?? AppDomain.CurrentDomain.BaseDirectory;
+            string basePath =
+                Path.GetDirectoryName(Environment.ProcessPath)
+                ?? AppDomain.CurrentDomain.BaseDirectory;
 
             string[] sourceFolders = { "사진", "동영상" };
 
@@ -47,6 +51,7 @@ namespace BH_PhonePhotoManager
 
             Console.WriteLine("다음 작업을 진행합니다.");
             Console.WriteLine();
+
             Console.WriteLine("  1. 사진 폴더 파일 이동");
             Console.WriteLine("  2. 동영상 폴더 파일 이동");
             Console.WriteLine("  3. 파일명에서 날짜 추출");
@@ -54,6 +59,7 @@ namespace BH_PhonePhotoManager
             Console.WriteLine("  5. 동일 파일명 존재 시 번호 추가");
             Console.WriteLine("  6. HEIC 파일을 JPG로 변환");
             Console.WriteLine("  7. 원본 HEIC 파일은 heic 폴더로 이동");
+            Console.WriteLine("  8. HEIC 병렬 변환 (최대 2개)");
             Console.WriteLine();
 
             Console.ForegroundColor = ConsoleColor.Yellow;
@@ -117,173 +123,245 @@ namespace BH_PhonePhotoManager
             Regex dateRegex = new Regex(
                 @"^(?<date>\d{8}|\d{4}_\d{2}_\d{2})");
 
+            // 병렬 작업 설정
+            int maxParallelism = Math.Min(
+                2,
+                Math.Max(1, Environment.ProcessorCount));
+
+            // 공유 변수 보호
+            object progressLock = new object();
+            object fileLock = new object();
+
             // 진행 화면 초기화
             InitializeProgressScreen(totalCount);
 
-            foreach (string file in files)
-            {
-                string fileName = Path.GetFileName(file);
+            Console.WriteLine();
 
-                processedCount++;
+            // ==================================
+            // 병렬 파일 처리
+            // ==================================
 
-                try
+            Parallel.ForEach(
+                files,
+                new ParallelOptions
                 {
-                    Match match = dateRegex.Match(fileName);
+                    MaxDegreeOfParallelism = maxParallelism
+                },
+                file =>
+                {
+                    string fileName = Path.GetFileName(file);
 
-                    if (!match.Success)
+                    int current = Interlocked.Increment(
+                        ref processedCount);
+
+                    try
                     {
-                        failedCount++;
+                        Match match = dateRegex.Match(fileName);
 
-                        ShowProgress(
-                            processedCount,
-                            totalCount,
-                            successCount,
-                            failedCount,
-                            heicCount,
-                            fileName,
-                            "날짜 규칙 오류");
-
-                        continue;
-                    }
-
-                    string dateText = match.Groups["date"].Value;
-                    string normalizedDate = dateText.Replace("_", "");
-
-                    // 날짜 유효성 검사
-                    if (!DateTime.TryParseExact(
-                        normalizedDate,
-                        "yyyyMMdd",
-                        CultureInfo.InvariantCulture,
-                        DateTimeStyles.None,
-                        out DateTime fileDate))
-                    {
-                        failedCount++;
-
-                        ShowProgress(
-                            processedCount,
-                            totalCount,
-                            successCount,
-                            failedCount,
-                            heicCount,
-                            fileName,
-                            "잘못된 날짜");
-
-                        continue;
-                    }
-
-                    // 연도 및 날짜 폴더 생성
-                    string yearFolder = fileDate.ToString("yyyy");
-
-                    string dateFolder =
-                        fileDate.ToString("yyMMdd") +
-                        "-" +
-                        fileDate.ToString("yyMMdd") +
-                        "_";
-
-                    string destinationFolder = Path.Combine(
-                        remakePath,
-                        yearFolder,
-                        dateFolder);
-
-                    Directory.CreateDirectory(destinationFolder);
-
-                    // HEIC 파일 여부 확인
-                    bool isHeic = string.Equals(
-                        Path.GetExtension(file),
-                        ".heic",
-                        StringComparison.OrdinalIgnoreCase);
-
-                    if (isHeic)
-                    {
-                        // ==================================
-                        // HEIC -> JPG 변환
-                        // ==================================
-
-                        string jpgFileName =
-                            Path.GetFileNameWithoutExtension(fileName) + ".jpg";
-
-                        // JPG 중복 파일명 처리
-                        string destinationFile = GetUniqueFilePath(
-                            destinationFolder,
-                            jpgFileName);
-
-                        // JPG 변환 및 저장
-                        using (var image = new MagickImage(file))
+                        if (!match.Success)
                         {
-                            image.Format = MagickFormat.Jpeg;
-                            image.Quality = 90;
+                            lock (progressLock)
+                            {
+                                failedCount++;
 
-                            image.Write(destinationFile);
+                                ShowProgress(
+                                    current,
+                                    totalCount,
+                                    successCount,
+                                    failedCount,
+                                    heicCount,
+                                    fileName,
+                                    "날짜 규칙 오류");
+                            }
+
+                            return;
                         }
 
-                        // JPG 저장 성공 후 원본 HEIC 이동
-                        string sourceFolder = Path.GetDirectoryName(file);
+                        string dateText = match.Groups["date"].Value;
+                        string normalizedDate = dateText.Replace("_", "");
 
-                        string heicFolder = Path.Combine(
-                            sourceFolder,
-                            "heic");
+                        // 날짜 유효성 검사
+                        if (!DateTime.TryParseExact(
+                            normalizedDate,
+                            "yyyyMMdd",
+                            CultureInfo.InvariantCulture,
+                            DateTimeStyles.None,
+                            out DateTime fileDate))
+                        {
+                            lock (progressLock)
+                            {
+                                failedCount++;
 
-                        Directory.CreateDirectory(heicFolder);
+                                ShowProgress(
+                                    current,
+                                    totalCount,
+                                    successCount,
+                                    failedCount,
+                                    heicCount,
+                                    fileName,
+                                    "잘못된 날짜");
+                            }
 
-                        // HEIC 원본 중복 파일명 처리
-                        string heicDestination = GetUniqueFilePath(
-                            heicFolder,
-                            fileName);
+                            return;
+                        }
 
-                        File.Move(file, heicDestination);
+                        // 연도 및 날짜 폴더 생성
+                        string yearFolder = fileDate.ToString("yyyy");
 
-                        successCount++;
-                        heicCount++;
+                        string dateFolder =
+                            fileDate.ToString("yyMMdd") +
+                            "-" +
+                            fileDate.ToString("yyMMdd") +
+                            "_";
 
-                        ShowProgress(
-                            processedCount,
-                            totalCount,
-                            successCount,
-                            failedCount,
-                            heicCount,
-                            jpgFileName,
-                            "HEIC 변환 및 이동 완료");
+                        string destinationFolder = Path.Combine(
+                            remakePath,
+                            yearFolder,
+                            dateFolder);
+
+                        Directory.CreateDirectory(destinationFolder);
+
+                        // HEIC 파일 여부 확인
+                        bool isHeic = string.Equals(
+                            Path.GetExtension(file),
+                            ".heic",
+                            StringComparison.OrdinalIgnoreCase);
+
+                        if (isHeic)
+                        {
+                            // ==================================
+                            // HEIC -> JPG 변환
+                            // ==================================
+
+                            string jpgFileName =
+                                Path.GetFileNameWithoutExtension(fileName)
+                                + ".jpg";
+
+                            string destinationFile;
+
+                            // JPG 파일명 예약
+                            lock (fileLock)
+                            {
+                                destinationFile = GetUniqueFilePath(
+                                    destinationFolder,
+                                    jpgFileName);
+
+                                using (File.Create(destinationFile))
+                                {
+                                }
+                            }
+
+                            try
+                            {
+                                // HEIC -> JPG 변환
+                                using (var image = new MagickImage(file))
+                                {
+                                    image.Format = MagickFormat.Jpeg;
+                                    image.Quality = 90;
+
+                                    image.Write(destinationFile);
+                                }
+
+                                // 원본 HEIC 이동
+                                string sourceFolder =
+                                    Path.GetDirectoryName(file);
+
+                                string heicFolder = Path.Combine(
+                                    sourceFolder,
+                                    "heic");
+
+                                Directory.CreateDirectory(heicFolder);
+
+                                lock (fileLock)
+                                {
+                                    string heicDestination =
+                                        GetUniqueFilePath(
+                                            heicFolder,
+                                            fileName);
+
+                                    File.Move(file, heicDestination);
+                                }
+
+                                lock (progressLock)
+                                {
+                                    successCount++;
+                                    heicCount++;
+
+                                    ShowProgress(
+                                        current,
+                                        totalCount,
+                                        successCount,
+                                        failedCount,
+                                        heicCount,
+                                        jpgFileName,
+                                        "HEIC 변환 및 이동 완료");
+                                }
+                            }
+                            catch
+                            {
+                                // 변환 실패 시 불완전한 JPG 삭제
+                                if (File.Exists(destinationFile))
+                                {
+                                    File.Delete(destinationFile);
+                                }
+
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            // ==================================
+                            // 일반 파일 이동
+                            // ==================================
+
+                            string destinationFile;
+
+                            lock (fileLock)
+                            {
+                                destinationFile = GetUniqueFilePath(
+                                    destinationFolder,
+                                    fileName);
+
+                                File.Move(file, destinationFile);
+                            }
+
+                            lock (progressLock)
+                            {
+                                successCount++;
+
+                                ShowProgress(
+                                    current,
+                                    totalCount,
+                                    successCount,
+                                    failedCount,
+                                    heicCount,
+                                    fileName,
+                                    "이동 완료");
+                            }
+                        }
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        // ==================================
-                        // 일반 파일 이동
-                        // ==================================
+                        lock (progressLock)
+                        {
+                            failedCount++;
 
-                        string destinationFile = GetUniqueFilePath(
-                            destinationFolder,
-                            fileName);
-
-                        File.Move(file, destinationFile);
-
-                        successCount++;
-
-                        ShowProgress(
-                            processedCount,
-                            totalCount,
-                            successCount,
-                            failedCount,
-                            heicCount,
-                            fileName,
-                            "이동 완료");
+                            ShowProgress(
+                                current,
+                                totalCount,
+                                successCount,
+                                failedCount,
+                                heicCount,
+                                fileName,
+                                "처리 실패: " + ex.Message);
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    failedCount++;
+                });
 
-                    ShowProgress(
-                        processedCount,
-                        totalCount,
-                        successCount,
-                        failedCount,
-                        heicCount,
-                        fileName,
-                        "처리 실패: " + ex.Message);
-                }
-            }
-
+            // ==================================
             // 최종 결과 화면
+            // ==================================
+
             ShowFinalResult(
                 totalCount,
                 successCount,
@@ -356,10 +434,16 @@ namespace BH_PhonePhotoManager
         }
 
         // 지정한 콘솔 행만 갱신
-        static void WriteAt(int row, string value, ConsoleColor color = ConsoleColor.Gray)
+        static void WriteAt(
+            int row,
+            string value,
+            ConsoleColor color = ConsoleColor.Gray)
         {
-            if (row >= Console.WindowHeight || Console.WindowWidth < 2)
+            if (row >= Console.WindowHeight ||
+                Console.WindowWidth < 2)
+            {
                 return;
+            }
 
             int width = Console.WindowWidth - 1;
 
@@ -405,7 +489,10 @@ namespace BH_PhonePhotoManager
             WriteAt(7, $"HEIC 변환   : {heicCount}개", ConsoleColor.Cyan);
 
             // 진행률
-            WriteAt(9, $"[{bar}] {percent,6:F2}%", ConsoleColor.Cyan);
+            WriteAt(
+                9,
+                $"[{bar}] {percent,6:F2}%",
+                ConsoleColor.Cyan);
 
             // 현재 파일
             WriteAt(12, fileName);
